@@ -1807,3 +1807,77 @@ mod pdir_delivery {
         assert_eq!(msrs.get(msr::X2APIC_LVTPC), LVTPC_NMI);
     }
 }
+
+#[test]
+fn handle_exit_returns_event_buffer_full_after_crossing_watermark_with_all_events_intact() {
+    use crate::devices::RdrandMode;
+    use crate::events::{
+        align_up, EventCategories, EventHeader, EventKind, RandomPayload,
+        EVENT_BUFFER_FLUSH_THRESHOLD, EVENT_BUFFER_SIZE, EVENT_HEADER_SIZE,
+    };
+    use crate::exit_record::ExitRecord;
+
+    let mut ctx = MockVmContext::new();
+    let buffer = std::vec![0u8; EVENT_BUFFER_SIZE];
+    ctx.state_mut().set_event_buffer(buffer.as_ptr() as *mut u8);
+    ctx.state_mut()
+        .set_event_categories(EventCategories::RANDOMNESS.union(EventCategories::EXIT));
+    ctx.state_mut().enable_exit_capture();
+    ctx.state_mut()
+        .devices
+        .random
+        .configure(RdrandMode::SeededRng, 0x1234_5678);
+
+    // Position the cursor just below the flush watermark so RDRAND's Randomness
+    // event crosses it, and the subsequent Exit record lands in the headroom.
+    let start_off = EVENT_BUFFER_FLUSH_THRESHOLD - 16;
+    ctx.state_mut().event_len = start_off;
+
+    ctx.set_exit_reason(ExitReason::Rdrand);
+    ctx.set_exit_qualification(0);
+    // 64-bit RDRAND into RAX (reg=0, operand size=2 -> 64-bit in bits 12:11).
+    ctx.state()
+        .vmcs
+        .set_field32(VmcsField32::VmExitInstructionInfo, 2 << 11);
+    ctx.set_guest_rflags(0x2);
+    ctx.set_guest_rip(0x2000);
+    ctx.set_instruction_len(3);
+
+    let result = handle_exit(&mut ctx, &MockKernel, &mut MockFrameAllocator::new());
+    assert_eq!(
+        result,
+        ExitHandlerResult::ExitToUserspace(ExitReason::EventBufferFull)
+    );
+    assert_eq!(ctx.get_guest_rip(), Some(0x2003));
+    ctx.state_mut()
+        .finalize_exit_memory_hash(0xCAFE_0000_0000_BEEF, 9);
+
+    let end_off = ctx.state().event_buffer_len();
+    assert!(end_off > EVENT_BUFFER_FLUSH_THRESHOLD);
+    assert!(end_off <= EVENT_BUFFER_SIZE);
+
+    // Verify both Randomness (seq 0) and Exit (seq 1) landed in order.
+    let rand_hdr =
+        unsafe { core::ptr::read_unaligned(buffer.as_ptr().add(start_off).cast::<EventHeader>()) };
+    assert_eq!(rand_hdr.seq, 0);
+    assert_eq!(rand_hdr.kind, EventKind::Randomness.as_u16());
+    assert_eq!(rand_hdr.len as usize, core::mem::size_of::<RandomPayload>());
+
+    let exit_off = start_off + EVENT_HEADER_SIZE + align_up(rand_hdr.len as usize, 8);
+    let exit_hdr =
+        unsafe { core::ptr::read_unaligned(buffer.as_ptr().add(exit_off).cast::<EventHeader>()) };
+    assert_eq!(exit_hdr.seq, 1);
+    assert_eq!(exit_hdr.kind, EventKind::Exit.as_u16());
+    assert_eq!(exit_hdr.len as usize, core::mem::size_of::<ExitRecord>());
+
+    let exit_rec = unsafe {
+        core::ptr::read_unaligned(
+            buffer
+                .as_ptr()
+                .add(exit_off + EVENT_HEADER_SIZE)
+                .cast::<ExitRecord>(),
+        )
+    };
+    assert_eq!(exit_rec.memory_hash, 0xCAFE_0000_0000_BEEF);
+    assert_eq!(exit_rec.cow_page_count, 9);
+}

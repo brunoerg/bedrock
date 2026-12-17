@@ -183,10 +183,17 @@ where
     let mut pool_exhausted = false;
     let exit_reason = loop {
         if pool_exhausted {
-            let (_, pool) = vm_file.vm_and_pool();
+            let (vm, pool) = vm_file.vm_and_pool();
             if !pool.refill() {
                 return -(bindings::ENOMEM as isize);
             }
+            // Don't start another `vm.run()` while above the event buffer's
+            // flush watermark; return so userspace drains `[0..event_len]`
+            // before retrying with the refilled pool.
+            if vm.state().event_buffer_full() {
+                break ExitReason::EventBufferFull;
+            }
+            pool_exhausted = false;
         }
 
         let _preempt_guard = PreemptionGuard::new();
@@ -194,8 +201,7 @@ where
 
         if first_iteration {
             // Clear only on first entry (userspace has drained the previous
-            // run); `event_clear` re-appends any event staged when the buffer
-            // filled mid-run.
+            // run).
             vm.state_mut().event_clear();
             first_iteration = false;
         }

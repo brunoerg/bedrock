@@ -193,9 +193,8 @@ pub enum ExitReason {
     VmcallIoResponse = 265,
     /// VMCALL hypercall: guest is ready (RAX=7).
     VmcallReady = 266,
-    /// The event buffer filled; the next record is pending. Userspace drains
-    /// `[0..event_len]` and the pending record is re-appended on the next RUN.
-    /// Guest state is unchanged.
+    /// The event buffer reached its flush watermark. Userspace drains
+    /// `[0..event_len]` and calls RUN again. Guest state is unchanged.
     EventBufferFull = 267,
     /// VMCALL hypercall: `HYPERCALL_FILE_FETCH` (RAX=10). The host fills the
     /// `bedrock-file-xfer` feedback buffer with the next file chunk (used to

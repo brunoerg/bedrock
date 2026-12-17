@@ -11,6 +11,7 @@ mod types;
 
 pub use types::{
     align_up, EventCategories, EventHeader, EventKind, InjectPayload, InjectSource,
-    IoChannelPayload, IoChannelPhase, RandomPayload, RandomSource, EVENT_BUFFER_PAGES,
-    EVENT_BUFFER_SIZE, EVENT_FLAG_DETERMINISTIC, EVENT_HEADER_SIZE,
+    IoChannelPayload, IoChannelPhase, RandomPayload, RandomSource, EVENT_BUFFER_FLUSH_THRESHOLD,
+    EVENT_BUFFER_HEADROOM, EVENT_BUFFER_PAGES, EVENT_BUFFER_SIZE, EVENT_FLAG_DETERMINISTIC,
+    EVENT_HEADER_SIZE,
 };

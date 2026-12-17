@@ -441,16 +441,25 @@ pub enum ExitTrigger {
 /// Synthetic (non-VMX) exit reason marking checkpoint entries.
 pub const EXIT_REASON_CHECKPOINT: u32 = 0xFFFFFFFF;
 
-/// Where a just-emitted `Exit` record's payload lives, so its deferred
-/// `memory_hash` field can be patched after the guest's memory stabilizes.
-#[derive(Clone, Copy)]
-pub enum ExitLoc {
-    /// Byte offset of the payload within the event buffer.
-    Buffer(usize),
-    /// The record was staged pending (buffer was full at emit); its payload is
-    /// at offset 0 of `event_pending_buf`.
-    Pending,
-}
+/// Worst-case bytes emitted into the event buffer during a single `run_loop`
+/// iteration:
+/// - `check_apic_timer`: `Inject`
+/// - `check_io_channel`: `IoChannel` (Request, up to `IO_CHANNEL_BUF_SIZE`)
+/// - Exit handler worst case (`HYPERCALL_SERIAL_WRITE`: early-boot line flush
+///   + paravirtual console page)
+/// - Post-dispatch `capture_exit`: `Exit`
+const MAX_EVENT_BYTES_PER_EXIT: usize = (EVENT_HEADER_SIZE
+    + align_up(core::mem::size_of::<InjectPayload>(), 8))
+    + (EVENT_HEADER_SIZE
+        + align_up(
+            core::mem::size_of::<IoChannelPayload>() + IO_CHANNEL_BUF_SIZE,
+            8,
+        ))
+    + (EVENT_HEADER_SIZE + align_up(SERIAL_LINE_ACC_SIZE, 8))
+    + (EVENT_HEADER_SIZE + align_up(SERIAL_CONSOLE_PAGE_SIZE, 8))
+    + (EVENT_HEADER_SIZE + align_up(core::mem::size_of::<ExitRecord>(), 8));
+
+const _: () = assert!(MAX_EVENT_BYTES_PER_EXIT <= EVENT_BUFFER_HEADROOM);
 
 /// Per-exit-type count and handling cycles (host RDTSC).
 #[repr(C)]
@@ -788,22 +797,9 @@ pub struct VmState<V: VirtualMachineControlStructure, I: InstructionCounter> {
     /// Enabled categories (via ioctl). Empty by default; a disabled category
     /// costs one bit test at emit time.
     pub event_categories: EventCategories,
-    /// One event staged because the buffer was full; `event_clear()`
-    /// re-appends it after the drain.
-    pub event_pending: Option<EventKind>,
-    /// Payload bytes of the pending event.
-    pub event_pending_buf: IoPageBufBox,
-    /// Number of valid bytes in `event_pending_buf`.
-    pub event_pending_len: usize,
-    /// Header flags of the pending event.
-    pub event_pending_flags: u16,
-    /// Emulated TSC the pending event was originally stamped with.
-    pub event_pending_tsc: u64,
-    /// Host (raw RDTSC) the pending event was originally stamped with.
-    pub event_pending_real_tsc: u64,
-    /// Location of the last `Exit` record awaiting
-    /// `finalize_exit_memory_hash`, if any.
-    pub pending_exit_loc: Option<ExitLoc>,
+    /// Payload byte offset within `event_buffer_ptr` of the last `Exit` record
+    /// awaiting `finalize_exit_memory_hash`, if any.
+    pub pending_exit_loc: Option<usize>,
     /// When true, skip memory hashing in exit records (memory_hash stays 0).
     pub skip_memory_hash: bool,
     /// TSC range for single-stepping (start, end). None means disabled.
@@ -1035,12 +1031,6 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
             event_len: 0,
             event_seq: 0,
             event_categories: EventCategories::empty(),
-            event_pending: None,
-            event_pending_buf: box_io_page_buf(),
-            event_pending_len: 0,
-            event_pending_flags: 0,
-            event_pending_tsc: 0,
-            event_pending_real_tsc: 0,
             pending_exit_loc: None,
             skip_memory_hash: false,
             single_step_tsc_range: None,
@@ -1078,8 +1068,7 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
     pub fn clear_event_buffer_ptr(&mut self) {
         self.event_buffer_ptr = None;
         self.event_len = 0;
-        self.event_pending = None;
-        self.event_pending_len = 0;
+        self.pending_exit_loc = None;
     }
 
     /// Number of valid bytes in the event buffer.
@@ -1087,9 +1076,11 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
         self.event_len
     }
 
-    /// True if an event was staged because the buffer filled (forces a drain).
+    /// True if the buffer has crossed its flush watermark, forcing a userspace
+    /// drain while `EVENT_BUFFER_HEADROOM` bytes remain for any other records
+    /// emitted in the same exit cycle.
     pub fn event_buffer_full(&self) -> bool {
-        self.event_pending.is_some()
+        self.event_len >= EVENT_BUFFER_FLUSH_THRESHOLD
     }
 
     /// Returns the event buffer virtual address for mmap.
@@ -1112,40 +1103,19 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
         self.event_categories.contains(kind.category())
     }
 
-    /// Reset the cursor after a drain and re-append the staged event, if any.
+    /// Reset the write cursor after userspace drains the buffer.
     /// Called at the start of every RUN ioctl.
     pub fn event_clear(&mut self) {
         self.event_len = 0;
-        if let Some(kind) = self.event_pending.take() {
-            let len = self.event_pending_len;
-            let flags = self.event_pending_flags;
-            let tsc = self.event_pending_tsc;
-            let real_tsc = self.event_pending_real_tsc;
-            // `event_pending_buf` is a separate allocation from the event buffer.
-            let src = self.event_pending_buf.as_ptr();
-            // SAFETY: `src` is valid for `len` bytes (set when the event was
-            // staged); the now-empty buffer has room for it.
-            unsafe {
-                self.event_write(kind, flags, tsc, real_tsc, src, len, core::ptr::null(), 0);
-            }
-            // Relocate a still-pending memory_hash patch to the buffer.
-            if kind == EventKind::Exit && matches!(self.pending_exit_loc, Some(ExitLoc::Pending)) {
-                self.pending_exit_loc = Some(ExitLoc::Buffer(self.event_len_at_last_record()));
-            }
-            self.event_pending_len = 0;
-        }
-    }
-
-    /// Payload offset of the record just re-appended by `event_clear`.
-    fn event_len_at_last_record(&self) -> usize {
-        let total = EVENT_HEADER_SIZE + align_up(self.event_pending_len, 8);
-        self.event_len - total + EVENT_HEADER_SIZE
+        self.pending_exit_loc = None;
     }
 
     /// Append one event stamped with the current emulated/host TSC.
     ///
-    /// Returns `false` if the buffer was full: the payload is staged and the
-    /// caller must advance RIP and exit to userspace to drain.
+    /// Returns `false` only if the hard ceiling [`EVENT_BUFFER_SIZE`] was
+    /// exceeded (unreachable during normal VM execution because
+    /// `event_buffer_full()` triggers a drain at
+    /// [`EVENT_BUFFER_FLUSH_THRESHOLD`]).
     pub fn event_append(&mut self, kind: EventKind, payload: &[u8]) -> bool {
         // Skip the host TSC read when filtered (the common case).
         if !self.event_categories.contains(kind.category()) {
@@ -1221,28 +1191,19 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
         let len = head_len + tail_len;
         let need = EVENT_HEADER_SIZE + align_up(len, 8);
         if self.event_len + need > EVENT_BUFFER_SIZE {
-            // Stage the payload for re-append after the drain. If one is already
-            // staged, drop this record rather than clobber it.
-            if self.event_pending.is_none() {
-                let cap = IO_CHANNEL_BUF_SIZE;
-                let head_copy = head_len.min(cap);
-                let tail_copy = tail_len.min(cap - head_copy);
-                let dst = self.event_pending_buf.as_mut_ptr().cast::<u8>();
-                // SAFETY: sources are valid for `head_copy`/`tail_copy` bytes;
-                // `dst` is a distinct buffer with room for `head_copy + tail_copy
-                // <= cap`. The tail copy is skipped when `tail_ptr` may be null.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(head_ptr, dst, head_copy);
-                    if tail_copy > 0 {
-                        core::ptr::copy_nonoverlapping(tail_ptr, dst.add(head_copy), tail_copy);
-                    }
-                }
-                self.event_pending = Some(kind);
-                self.event_pending_len = head_copy + tail_copy;
-                self.event_pending_flags = flags;
-                self.event_pending_tsc = tsc;
-                self.event_pending_real_tsc = real_tsc;
-            }
+            // Unreachable under normal VM execution: `event_buffer_full()`
+            // forces a drain at `EVENT_BUFFER_FLUSH_THRESHOLD`, leaving
+            // `EVENT_BUFFER_HEADROOM` >= `MAX_EVENT_BYTES_PER_EXIT` bytes.
+            // Advance `event_seq` so any consumer sees a sequence gap rather
+            // than a silent drop.
+            log_err!(
+                "event buffer hard overflow: kind={:?} need={} event_len={} size={}\n",
+                kind,
+                need,
+                self.event_len,
+                EVENT_BUFFER_SIZE,
+            );
+            self.event_seq = self.event_seq.wrapping_add(1);
             return false;
         }
         let header = EventHeader {
@@ -1418,35 +1379,27 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
                 0,
             )
         };
-        self.pending_exit_loc = Some(if fit {
-            ExitLoc::Buffer(payload_off)
-        } else {
-            ExitLoc::Pending
-        });
+        self.pending_exit_loc = fit.then_some(payload_off);
     }
 
     /// Patch `memory_hash` and `cow_page_count` into the last emitted `Exit`
     /// record, once guest memory has stabilized. No-op if none is pending.
     pub fn finalize_exit_memory_hash(&mut self, memory_hash: u64, cow_page_count: u32) {
-        let loc = match self.pending_exit_loc.take() {
-            Some(l) => l,
+        let payload_off = match self.pending_exit_loc.take() {
+            Some(off) => off,
+            None => return,
+        };
+        let base = match self.event_buffer_ptr {
+            Some(b) => b,
             None => return,
         };
         let mh_off = core::mem::offset_of!(ExitRecord, memory_hash);
         let cc_off = core::mem::offset_of!(ExitRecord, cow_page_count);
-        let payload_base: *mut u8 = match loc {
-            ExitLoc::Buffer(payload_off) => match self.event_buffer_ptr {
-                // SAFETY: `payload_off` is within the 1 MB buffer (the record
-                // was written there).
-                Some(base) => unsafe { base.add(payload_off) },
-                None => return,
-            },
-            // Patch the staged copy so the re-appended record carries the hash.
-            ExitLoc::Pending => self.event_pending_buf.as_mut_ptr().cast::<u8>(),
-        };
-        // SAFETY: both fields lie within the 512-byte payload, and
+        // SAFETY: `payload_off` is within the 1 MB buffer (the record was
+        // written there), both fields lie within the 512-byte payload, and
         // `payload_base` is 8-aligned (aligned record + 32-byte header).
         unsafe {
+            let payload_base = base.add(payload_off);
             core::ptr::write(payload_base.add(mh_off).cast::<u64>(), memory_hash);
             core::ptr::write(payload_base.add(cc_off).cast::<u32>(), cow_page_count);
         }
@@ -1815,12 +1768,6 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
             event_len: 0,
             event_seq: 0,
             event_categories: EventCategories::empty(),
-            event_pending: None,
-            event_pending_buf: box_io_page_buf(),
-            event_pending_len: 0,
-            event_pending_flags: 0,
-            event_pending_tsc: 0,
-            event_pending_real_tsc: 0,
             pending_exit_loc: None,
             skip_memory_hash: false,
             single_step_tsc_range: None,
@@ -2033,12 +1980,6 @@ impl<V: VirtualMachineControlStructure, I: InstructionCounter> VmState<V, I> {
             event_len: 0,
             event_seq: 0,
             event_categories: EventCategories::empty(),
-            event_pending: None,
-            event_pending_buf: box_io_page_buf(),
-            event_pending_len: 0,
-            event_pending_flags: 0,
-            event_pending_tsc: 0,
-            event_pending_real_tsc: 0,
             pending_exit_loc: None,
             skip_memory_hash: false,
             single_step_tsc_range: None,

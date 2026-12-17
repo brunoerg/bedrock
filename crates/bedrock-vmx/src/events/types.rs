@@ -35,6 +35,17 @@ pub const EVENT_BUFFER_SIZE: usize = 1024 * 1024;
 /// Number of 4 KB pages in the event buffer.
 pub const EVENT_BUFFER_PAGES: usize = EVENT_BUFFER_SIZE / 4096;
 
+/// Reserved tail headroom inside [`EVENT_BUFFER_SIZE`] so that once the
+/// buffer crosses the flush watermark, all remaining events emitted in the
+/// same VM-exit cycle still fit in order without staging, dropping, or
+/// reordering. Must exceed the worst-case bytes emitted in one run-loop
+/// iteration (checked at compile time in `vm_state`).
+pub const EVENT_BUFFER_HEADROOM: usize = 32 * 1024;
+
+/// Soft high-watermark at which `event_buffer_full()` becomes true and the
+/// exit dispatcher forces a userspace drain (`ExitReason::EventBufferFull`).
+pub const EVENT_BUFFER_FLUSH_THRESHOLD: usize = EVENT_BUFFER_SIZE - EVENT_BUFFER_HEADROOM;
+
 /// Size of [`EventHeader`] in bytes.
 pub const EVENT_HEADER_SIZE: usize = 32;
 

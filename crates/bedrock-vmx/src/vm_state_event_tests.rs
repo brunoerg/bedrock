@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 //! Producer-side tests for the unified event stream: `event_append` framing,
-//! category filtering, and the buffer-full pending / `event_clear` re-append
+//! category filtering, and the flush-watermark / headroom / `event_clear`
 //! path. The userspace reader (`bedrock_vm::events`) is tested separately;
 //! these tests parse the raw bytes by hand to confirm the producer emits
 //! spec-compliant TLV records.
@@ -13,12 +13,14 @@ use std::vec::Vec;
 
 use crate::events::{
     align_up, EventCategories, EventKind, InjectPayload, InjectSource, IoChannelPayload,
-    IoChannelPhase, RandomPayload, RandomSource, EVENT_BUFFER_SIZE, EVENT_HEADER_SIZE,
+    IoChannelPhase, RandomPayload, RandomSource, EVENT_BUFFER_FLUSH_THRESHOLD, EVENT_BUFFER_SIZE,
+    EVENT_HEADER_SIZE,
 };
 use crate::exit_record::ExitRecord;
 use crate::exits::ExitReason;
 use crate::tests::MockVmContext;
 use crate::traits::{VirtualMachineControlStructure, VmContext};
+use crate::vm_state::{IO_CHANNEL_BUF_SIZE, SERIAL_CONSOLE_PAGE_SIZE, SERIAL_LINE_ACC_SIZE};
 use crate::VmcsFieldNatural;
 
 /// A backing buffer kept alive for the duration of a test, attached to the VM.
@@ -230,47 +232,47 @@ fn typed_payloads_roundtrip() {
 }
 
 #[test]
-fn buffer_full_stages_pending_then_event_clear_reappends() {
+fn flush_watermark_triggers_full_and_event_clear_resets() {
     let mut ctx = MockVmContext::new();
     let mut eb = EventBuf::new();
     eb.attach(&mut ctx);
     ctx.state_mut()
         .set_event_categories(EventCategories::SERIAL);
 
-    // Fill the buffer with ~4 KB records until one does not fit.
+    // Fill the buffer with ~4 KB records until the flush watermark is reached.
     let payload = vec![0xABu8; 4000];
+    let one_record = EVENT_HEADER_SIZE + align_up(4000, 8);
     let mut appended = 0u64;
-    loop {
-        if !ctx.state_mut().event_append(EventKind::Serial, &payload) {
-            break;
-        }
+    while !ctx.state().event_buffer_full() {
+        assert!(ctx.state_mut().event_append(EventKind::Serial, &payload));
         appended += 1;
         assert!(
             appended < 1000,
-            "buffer should fill well before 1000 records"
+            "buffer should hit watermark well before 1000 records"
         );
     }
 
-    // The overflowing record is staged as pending; the buffer holds `appended`
-    // records and `event_seq` advanced exactly that many times (the pending
-    // record has not consumed a seq yet).
+    // The record that crossed the watermark is already in the buffer (not
+    // staged elsewhere), with headroom still available before EVENT_BUFFER_SIZE.
     let len_before_clear = ctx.state().event_buffer_len();
-    assert!(len_before_clear > 0);
-    assert!(ctx.state().event_seq == appended);
+    assert!(len_before_clear >= EVENT_BUFFER_FLUSH_THRESHOLD);
+    assert!(len_before_clear < EVENT_BUFFER_SIZE);
+    assert_eq!(len_before_clear, appended as usize * one_record);
+    assert_eq!(ctx.state().event_seq, appended);
 
-    // Userspace drains, then event_clear re-appends the pending record into the
-    // emptied buffer.
+    // Userspace drains, then event_clear resets the cursor while keeping seq
+    // monotonic across drains.
     ctx.state_mut().event_clear();
-    let len_after = ctx.state().event_buffer_len();
-    let one_record = EVENT_HEADER_SIZE + align_up(4000, 8);
-    assert_eq!(len_after, one_record);
+    assert_eq!(ctx.state().event_buffer_len(), 0);
+    assert!(!ctx.state().event_buffer_full());
+    assert_eq!(ctx.state().event_seq, appended);
 
-    let bytes = eb.bytes(len_after);
+    // Next record starts at offset 0 with the next sequence number.
+    assert!(ctx.state_mut().event_append(EventKind::Serial, &payload));
+    let bytes = eb.bytes(one_record);
     let h = parse_header(bytes, 0);
-    // The re-appended record keeps its original seq (== appended) and len.
     assert_eq!(h.seq, appended);
     assert_eq!(h.len, 4000);
-    // seq has now advanced past it.
     assert_eq!(ctx.state().event_seq, appended + 1);
 }
 
@@ -377,4 +379,262 @@ fn exit_record_reports_live_vmcs_guest_rsp() {
     assert_eq!(h.kind, EventKind::Exit.as_u16());
     let rsp_off = EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, rsp);
     assert_eq!(rd_u64(bytes, rsp_off), live_rsp);
+}
+
+/// Crossing the flush watermark during a multi-event exit cycle must keep
+/// every event in order without dropping or truncating anything — even for the
+/// worst-case iteration: `Inject` + full 4 KB `IoChannel` Request (4,112 B
+/// payload) + early-boot `Serial` flush (256 B) + paravirtual `Serial` console
+/// write (4,096 B) + finalized `Exit` record (512 B).
+#[test]
+fn headroom_preserves_worst_case_exit_cycle_in_order() {
+    let mut ctx = MockVmContext::new();
+    let mut eb = EventBuf::new();
+    eb.attach(&mut ctx);
+    ctx.state_mut().set_event_categories(
+        EventCategories::INJECT
+            .union(EventCategories::IO_CHANNEL)
+            .union(EventCategories::SERIAL)
+            .union(EventCategories::EXIT),
+    );
+    ctx.state_mut().enable_exit_capture();
+
+    // Start just below the flush watermark so the very first record crosses it.
+    let start_off = EVENT_BUFFER_FLUSH_THRESHOLD - 8;
+    ctx.state_mut().event_len = start_off;
+    assert!(!ctx.state().event_buffer_full());
+
+    // 1. Inject (48 B) -> crosses watermark.
+    let inject = InjectPayload {
+        vector: 0xEC,
+        source: InjectSource::Timer as u8,
+        _pad: [0; 6],
+        target_tsc: 1000,
+    };
+    assert!(ctx
+        .state_mut()
+        .event_append(EventKind::Inject, pod_bytes(&inject)));
+    assert!(ctx.state().event_buffer_full());
+
+    // 2. Full-size IoChannel Request (16 B header + 4,096 B data = 4,112 B).
+    let io_req: Vec<u8> = (0..IO_CHANNEL_BUF_SIZE)
+        .map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8)
+        .collect();
+    ctx.state_mut().io_channel.request_buf[..IO_CHANNEL_BUF_SIZE].copy_from_slice(&io_req);
+    ctx.state_mut().io_channel.request_len = IO_CHANNEL_BUF_SIZE;
+    let io_payload = IoChannelPayload {
+        phase: IoChannelPhase::Request as u8,
+        _pad: [0; 7],
+        target_tsc: 2000,
+    };
+    assert!(ctx.state_mut().event_emit_io_channel(&io_payload));
+
+    // 3. Full early-boot serial line flush (256 B).
+    let early_line = [b'S'; SERIAL_LINE_ACC_SIZE];
+    ctx.state_mut().serial_line_buf[..SERIAL_LINE_ACC_SIZE].copy_from_slice(&early_line);
+    ctx.state_mut().serial_line_len = SERIAL_LINE_ACC_SIZE;
+    assert!(ctx.state_mut().event_flush_serial_line());
+
+    // 4. Full paravirtual console write (4,096 B).
+    let console_data = [b'C'; SERIAL_CONSOLE_PAGE_SIZE];
+    ctx.state_mut().serial_console.pending_buf[..SERIAL_CONSOLE_PAGE_SIZE]
+        .copy_from_slice(&console_data);
+    assert!(ctx.state_mut().event_emit_console(SERIAL_CONSOLE_PAGE_SIZE));
+
+    // 5. Exit record + deferred memory hash finalization.
+    ctx.state_mut().capture_exit(ExitReason::Vmcall, 0, true);
+    ctx.state_mut()
+        .finalize_exit_memory_hash(0x0123_4567_89AB_CDEF, 42);
+
+    let end_off = ctx.state().event_buffer_len();
+    assert!(end_off <= EVENT_BUFFER_SIZE);
+    assert_eq!(ctx.state().event_seq, 5);
+
+    // Parse all 5 records sequentially and verify order, seq, and intact data.
+    let bytes = eb.bytes(end_off);
+    let mut off = start_off;
+
+    // Record 0: Inject
+    let h0 = parse_header(bytes, off);
+    assert_eq!(h0.seq, 0);
+    assert_eq!(h0.kind, EventKind::Inject.as_u16());
+    assert_eq!(h0.len as usize, core::mem::size_of::<InjectPayload>());
+    off += EVENT_HEADER_SIZE + align_up(h0.len as usize, 8);
+
+    // Record 1: IoChannel Request (full 4,112 B, no truncation of tail bytes)
+    let h1 = parse_header(bytes, off);
+    assert_eq!(h1.seq, 1);
+    assert_eq!(h1.kind, EventKind::IoChannel.as_u16());
+    let io_hdr_len = core::mem::size_of::<IoChannelPayload>();
+    assert_eq!(h1.len as usize, io_hdr_len + IO_CHANNEL_BUF_SIZE);
+    assert_eq!(
+        &bytes[off + EVENT_HEADER_SIZE + io_hdr_len
+            ..off + EVENT_HEADER_SIZE + io_hdr_len + IO_CHANNEL_BUF_SIZE],
+        io_req.as_slice()
+    );
+    off += EVENT_HEADER_SIZE + align_up(h1.len as usize, 8);
+
+    // Record 2: Early-boot Serial flush
+    let h2 = parse_header(bytes, off);
+    assert_eq!(h2.seq, 2);
+    assert_eq!(h2.kind, EventKind::Serial.as_u16());
+    assert_eq!(h2.len as usize, SERIAL_LINE_ACC_SIZE);
+    assert_eq!(
+        &bytes[off + EVENT_HEADER_SIZE..off + EVENT_HEADER_SIZE + SERIAL_LINE_ACC_SIZE],
+        &early_line[..]
+    );
+    off += EVENT_HEADER_SIZE + align_up(h2.len as usize, 8);
+
+    // Record 3: Paravirtual Serial console write
+    let h3 = parse_header(bytes, off);
+    assert_eq!(h3.seq, 3);
+    assert_eq!(h3.kind, EventKind::Serial.as_u16());
+    assert_eq!(h3.len as usize, SERIAL_CONSOLE_PAGE_SIZE);
+    assert_eq!(
+        &bytes[off + EVENT_HEADER_SIZE..off + EVENT_HEADER_SIZE + SERIAL_CONSOLE_PAGE_SIZE],
+        &console_data[..]
+    );
+    off += EVENT_HEADER_SIZE + align_up(h3.len as usize, 8);
+
+    // Record 4: Exit with finalized memory_hash and cow_page_count
+    let h4 = parse_header(bytes, off);
+    assert_eq!(h4.seq, 4);
+    assert_eq!(h4.kind, EventKind::Exit.as_u16());
+    assert_eq!(h4.len as usize, core::mem::size_of::<ExitRecord>());
+    let mh_off = off + EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, memory_hash);
+    let cc_off = off + EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, cow_page_count);
+    assert_eq!(rd_u64(bytes, mh_off), 0x0123_4567_89AB_CDEF);
+    assert_eq!(rd_u32(bytes, cc_off), 42);
+    off += EVENT_HEADER_SIZE + align_up(h4.len as usize, 8);
+
+    assert_eq!(off, end_off);
+}
+
+/// A large record A that crosses the flush watermark followed by a smaller
+/// record B and an Exit record must all land in the buffer in strict emission
+/// order `[A, B, Exit]` (never B before A), with `finalize_exit_memory_hash`
+/// patching only the Exit record.
+#[test]
+fn records_stay_in_order_across_flush_watermark() {
+    let mut ctx = MockVmContext::new();
+    let mut eb = EventBuf::new();
+    eb.attach(&mut ctx);
+    ctx.state_mut().set_event_categories(
+        EventCategories::SERIAL
+            .union(EventCategories::RANDOMNESS)
+            .union(EventCategories::EXIT),
+    );
+    ctx.state_mut().enable_exit_capture();
+
+    let start_off = EVENT_BUFFER_FLUSH_THRESHOLD - 128;
+    ctx.state_mut().event_len = start_off;
+
+    // Record A: 1,000-byte Serial record crosses the flush watermark.
+    let payload_a = [b'A'; 1000];
+    ctx.set_emulated_tsc(100);
+    assert!(ctx.state_mut().event_append(EventKind::Serial, &payload_a));
+    assert!(ctx.state().event_buffer_full());
+
+    // Record B: small 16-byte Randomness record arrives before drain.
+    let rand_b = RandomPayload {
+        value: 0xCAFE_BABE_1234_5678,
+        source: RandomSource::Rdrand as u8,
+        width: 8,
+        ..RandomPayload::default()
+    };
+    ctx.set_emulated_tsc(200);
+    assert!(ctx
+        .state_mut()
+        .event_append(EventKind::Randomness, pod_bytes(&rand_b)));
+
+    // Record C: Exit record finalized with memory_hash.
+    ctx.set_emulated_tsc(300);
+    ctx.state_mut().capture_exit(ExitReason::Rdrand, 0, true);
+    ctx.state_mut()
+        .finalize_exit_memory_hash(0xDEAD_BEEF_DEAD_BEEF, 7);
+
+    let end_off = ctx.state().event_buffer_len();
+    let bytes = eb.bytes(end_off);
+    let mut off = start_off;
+
+    let ha = parse_header(bytes, off);
+    assert_eq!(ha.seq, 0);
+    assert_eq!(ha.tsc, 100);
+    assert_eq!(ha.kind, EventKind::Serial.as_u16());
+    assert_eq!(
+        &bytes[off + EVENT_HEADER_SIZE..off + EVENT_HEADER_SIZE + payload_a.len()],
+        &payload_a[..]
+    );
+    off += EVENT_HEADER_SIZE + align_up(ha.len as usize, 8);
+
+    let hb = parse_header(bytes, off);
+    assert_eq!(hb.seq, 1);
+    assert_eq!(hb.tsc, 200);
+    assert_eq!(hb.kind, EventKind::Randomness.as_u16());
+    assert_eq!(
+        rd_u64(bytes, off + EVENT_HEADER_SIZE),
+        0xCAFE_BABE_1234_5678
+    );
+    off += EVENT_HEADER_SIZE + align_up(hb.len as usize, 8);
+
+    let hc = parse_header(bytes, off);
+    assert_eq!(hc.seq, 2);
+    assert_eq!(hc.tsc, 300);
+    assert_eq!(hc.kind, EventKind::Exit.as_u16());
+    let mh_off = off + EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, memory_hash);
+    let cc_off = off + EVENT_HEADER_SIZE + core::mem::offset_of!(ExitRecord, cow_page_count);
+    assert_eq!(rd_u64(bytes, mh_off), 0xDEAD_BEEF_DEAD_BEEF);
+    assert_eq!(rd_u32(bytes, cc_off), 7);
+    off += EVENT_HEADER_SIZE + align_up(hc.len as usize, 8);
+
+    assert_eq!(off, end_off);
+}
+
+/// Defensive fallback: if a caller ever exceeds the hard `EVENT_BUFFER_SIZE`
+/// ceiling without draining, the write is refused without corrupting existing
+/// bytes, `finalize_exit_memory_hash` is a no-op, and `event_seq` advances so
+/// consumers see a sequence gap rather than a silent drop.
+#[test]
+fn hard_overflow_drops_safely_and_advances_seq() {
+    let mut ctx = MockVmContext::new();
+    let mut eb = EventBuf::new();
+    eb.attach(&mut ctx);
+    ctx.state_mut()
+        .set_event_categories(EventCategories::SERIAL.union(EventCategories::EXIT));
+    ctx.state_mut().enable_exit_capture();
+
+    // Write one valid Serial record right near the hard end of the buffer.
+    let prior_payload = [b'X'; 400];
+    let prior_rec_len = EVENT_HEADER_SIZE + align_up(prior_payload.len(), 8);
+    let prior_off = EVENT_BUFFER_SIZE - prior_rec_len - 16;
+    ctx.state_mut().event_len = prior_off;
+    assert!(ctx
+        .state_mut()
+        .event_append(EventKind::Serial, &prior_payload));
+    assert_eq!(ctx.state().event_len, EVENT_BUFFER_SIZE - 16);
+    assert_eq!(ctx.state().event_seq, 1);
+
+    // Neither a Serial nor an Exit record fits in the remaining 16 bytes.
+    assert!(!ctx.state_mut().event_append(EventKind::Serial, b"overflow"));
+    assert_eq!(ctx.state().event_len, EVENT_BUFFER_SIZE - 16);
+    assert_eq!(ctx.state().event_seq, 2);
+
+    ctx.state_mut().capture_exit(ExitReason::Cpuid, 0, true);
+    assert_eq!(ctx.state().pending_exit_loc, None);
+    assert_eq!(ctx.state().event_len, EVENT_BUFFER_SIZE - 16);
+    assert_eq!(ctx.state().event_seq, 3);
+
+    // Finalizing after a dropped Exit must not touch the buffer.
+    ctx.state_mut()
+        .finalize_exit_memory_hash(0xDEAD_BEEF_DEAD_BEEF, 0x7777_7777);
+
+    // The earlier Serial record is completely untouched.
+    let bytes = eb.bytes(ctx.state().event_buffer_len());
+    let h = parse_header(bytes, prior_off);
+    assert_eq!(h.seq, 0);
+    assert_eq!(h.kind, EventKind::Serial.as_u16());
+    assert_eq!(
+        &bytes[prior_off + EVENT_HEADER_SIZE..prior_off + EVENT_HEADER_SIZE + prior_payload.len()],
+        &prior_payload[..]
+    );
 }

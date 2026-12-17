@@ -403,9 +403,10 @@ pub fn handle_exit<C: VmContext, K: Kernel, A: CowAllocator<C::CowPage>>(
             .capture_exit(reason, qual, !non_deterministic_exit);
     }
 
-    // Force a drain round-trip if the buffer filled and we would re-enter; the
-    // staged record is re-appended on the next RUN via `event_clear()`. Guest
-    // state is untouched, so this stays deterministic.
+    // Force a drain round-trip if the buffer reached its flush watermark and we
+    // would re-enter. All records emitted in this exit cycle are already in the
+    // buffer (within `EVENT_BUFFER_HEADROOM`), and guest state is untouched, so
+    // this stays deterministic.
     if ctx.state().event_buffer_full() && matches!(result, ExitHandlerResult::Continue) {
         return ExitHandlerResult::ExitToUserspace(ExitReason::EventBufferFull);
     }
